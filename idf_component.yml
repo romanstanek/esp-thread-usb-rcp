@@ -1,0 +1,7 @@
+license: MIT
+description: USB CDC-ACM byte transport for ESP-IDF custom Spinel hosts
+targets: [esp32p4, esp32s3]
+dependencies:
+  idf: ">=6.2.0-beta1"
+  espressif/usb: "1.7.0"
+  espressif/usb_host_cdc_acm: "2.4.1"

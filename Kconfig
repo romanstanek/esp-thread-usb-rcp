@@ -1,0 +1,18 @@
+menu "Thread USB RCP"
+    config P4_ZBT2_USB_VID
+        hex "USB vendor ID"
+        range 0x0001 0xffff
+        default 0x303a
+    config P4_ZBT2_USB_PID
+        hex "USB product ID"
+        range 0x0001 0xffff
+        default 0x831a
+    config P4_ZBT2_CDC_INTERFACE
+        int "CDC communication interface"
+        default 0
+        range 0 255
+    config P4_ZBT2_BAUDRATE
+        int "Radio bridge baud rate"
+        range 9600 5000000
+        default 460800
+endmenu
