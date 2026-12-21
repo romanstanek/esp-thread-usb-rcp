@@ -33,9 +33,27 @@ typedef struct {
     uint32_t recovery_episodes, recovery_window_episodes, rcp_window_restorations;
     uint32_t recovery_limit, recovery_window_seconds;
     uint64_t restart_due_uptime_ms;
+    /* Boot-lifetime ring insertions, excluding merges. May exceed capacity.
+     * Use the snapshot helpers below to enumerate retained entries. */
     uint32_t event_count;
     usb_rcp_event_t events[USB_RCP_EVENT_COUNT];
 } usb_rcp_stats_t;
+
+/* Retained entries are ordered by insertion, oldest first. A repeated
+ * reason/code updates its entry in place without changing insertion order. */
+static inline size_t usb_rcp_retained_event_count(const usb_rcp_stats_t *stats)
+{
+    return stats->event_count < USB_RCP_EVENT_COUNT ? stats->event_count : USB_RCP_EVENT_COUNT;
+}
+
+/* Returns NULL outside the retained range. The caller owns the snapshot. */
+static inline const usb_rcp_event_t *usb_rcp_event_at(const usb_rcp_stats_t *stats, size_t index)
+{
+    size_t retained = usb_rcp_retained_event_count(stats);
+    if (index >= retained) return NULL;
+    size_t first = stats->event_count - retained;
+    return &stats->events[(first + index) % USB_RCP_EVENT_COUNT];
+}
 
 esp_err_t usb_rcp_start(void);
 esp_err_t usb_rcp_wait_ready(void);
@@ -47,6 +65,8 @@ void usb_rcp_before_rcp_restore(void);
 typedef struct {
     bool ready, fault;
 } usb_rcp_link_state_t;
+/* Both getters sample ready and fault together. A later callback may change
+ * the link before the next I/O operation. */
 usb_rcp_link_state_t usb_rcp_get_link_state(void);
 void usb_rcp_get_stats(usb_rcp_stats_t *out);
 void usb_rcp_set_observe_only(bool enabled);

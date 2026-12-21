@@ -31,8 +31,8 @@ typedef int esp_err_t;
 #define tskNO_AFFINITY -1
 typedef int portMUX_TYPE;
 #define portMUX_INITIALIZER_UNLOCKED 0
-#define portENTER_CRITICAL(x) ((void)(x))
-#define portEXIT_CRITICAL(x) ((void)(x))
+void portENTER_CRITICAL(portMUX_TYPE *lock);
+void portEXIT_CRITICAL(portMUX_TYPE *lock);
 typedef void *StreamBufferHandle_t;
 StreamBufferHandle_t xStreamBufferCreate(size_t, size_t);
 size_t xStreamBufferSend(StreamBufferHandle_t, const void *, size_t, unsigned);

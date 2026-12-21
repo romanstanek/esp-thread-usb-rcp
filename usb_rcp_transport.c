@@ -21,7 +21,11 @@ static StreamBufferHandle_t s_rx;
 /* CDC ownership, close/open and stream reset belong exclusively to the OT task.
  * Callbacks only enqueue bytes or latch faults; HTTP only reads snapshots. */
 static cdc_acm_dev_hdl_t s_device;
-static atomic_bool s_fault, s_ready, s_accept_rx, s_observe_only, s_host_failed;
+/* Publish readiness and latch faults under the same lock. Never hold this
+ * across driver calls, stream operations, logging or the stats lock. */
+static portMUX_TYPE s_link_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool s_fault, s_ready, s_accept_rx;
+static atomic_bool s_observe_only, s_host_failed;
 static atomic_int s_host_error;
 static portMUX_TYPE s_stats_lock = portMUX_INITIALIZER_UNLOCKED;
 static usb_rcp_stats_t s_stats;
@@ -89,8 +93,8 @@ static void record_event(const char *reason, int code)
     /* Merge retained reason/code pairs. Distinct pairs still roll over; the
      * immutable first_fault and halt_reason live outside this summary ring.
      * Merging loses occurrence order; use observer snapshots for sequence. */
-    uint32_t retained = s_stats.event_count < USB_RCP_EVENT_COUNT ? s_stats.event_count : USB_RCP_EVENT_COUNT;
-    for (uint32_t i = 0; i < retained; i++) {
+    size_t retained = usb_rcp_retained_event_count(&s_stats);
+    for (size_t i = 0; i < retained; i++) {
         usb_rcp_event_t *previous = &s_stats.events[i];
         if (previous->code == code && strcmp(previous->reason, reason) == 0) {
             previous->last_uptime_ms = ms;
@@ -109,11 +113,22 @@ static void record_event(const char *reason, int code)
     portEXIT_CRITICAL(&s_stats_lock);
 }
 
+static bool latch_fault(void)
+{
+    portENTER_CRITICAL(&s_link_lock);
+    bool first = !s_fault;
+    s_fault = true;
+    s_ready = false;
+    s_accept_rx = false;
+    portEXIT_CRITICAL(&s_link_lock);
+    return first;
+}
+
 static void fail_transport(const char *reason, int code)
 {
+    bool first = latch_fault();
     remember_fault(reason, code, false);
-    atomic_store(&s_ready, false);
-    if (!atomic_exchange(&s_fault, true)) {
+    if (first) {
         record_event(reason, code);
         ESP_LOGE(TAG, "%s code=%d; radio I/O stopped, NVS preserved", reason, code);
     }
@@ -123,7 +138,10 @@ static void fail_transport(const char *reason, int code)
 static bool receive_bytes(const uint8_t *data, size_t length, void *context)
 {
     (void)context;
-    if (!atomic_load(&s_accept_rx) || atomic_load(&s_fault)) return true;
+    portENTER_CRITICAL(&s_link_lock);
+    bool accept = s_accept_rx;
+    portEXIT_CRITICAL(&s_link_lock);
+    if (!accept) return true;
     size_t accepted = xStreamBufferSend(s_rx, data, length, 0);
     size_t occupied = xStreamBufferBytesAvailable(s_rx);
     portENTER_CRITICAL(&s_stats_lock);
@@ -172,8 +190,10 @@ static void usb_events(void *context)
 /* Close first: no driver callbacks may touch the stream while it is reset. */
 static esp_err_t close_device(void)
 {
-    atomic_store(&s_accept_rx, false);
-    atomic_store(&s_ready, false);
+    portENTER_CRITICAL(&s_link_lock);
+    s_accept_rx = false;
+    s_ready = false;
+    portEXIT_CRITICAL(&s_link_lock);
     if (s_device) {
         esp_err_t err = cdc_acm_host_close(s_device);
         if (err != ESP_OK) return err;
@@ -185,19 +205,27 @@ static esp_err_t close_device(void)
 
 static esp_err_t connect_once(void)
 {
-    if (atomic_load(&s_host_failed)) usb_rcp_halt("USB host unavailable", atomic_load(&s_host_error));
     const cdc_acm_host_device_config_t device = {
         .connection_timeout_ms = 1000, .out_buffer_size = 4096,
         /* Preserve prompt delivery of full endpoint packets. */
         .in_buffer_size = 0, .event_cb = device_event, .data_cb = receive_bytes,
     };
-    atomic_store(&s_fault, false);
-    atomic_store(&s_accept_rx, true);
+    portENTER_CRITICAL(&s_link_lock);
+    if (atomic_load(&s_host_failed)) {
+        portEXIT_CRITICAL(&s_link_lock);
+        usb_rcp_halt("USB host unavailable", atomic_load(&s_host_error));
+    }
+    s_fault = false;
+    s_ready = false;
+    s_accept_rx = true;
+    portEXIT_CRITICAL(&s_link_lock);
     esp_err_t err = cdc_acm_host_open(CONFIG_P4_ZBT2_USB_VID, CONFIG_P4_ZBT2_USB_PID,
                                     CONFIG_P4_ZBT2_CDC_INTERFACE, &device, &s_device);
     if (atomic_load(&s_host_failed)) usb_rcp_halt("USB host unavailable", atomic_load(&s_host_error));
     if (err != ESP_OK) {
-        atomic_store(&s_accept_rx, false);
+        portENTER_CRITICAL(&s_link_lock);
+        s_accept_rx = false;
+        portEXIT_CRITICAL(&s_link_lock);
         return err;
     }
     const cdc_acm_line_coding_t coding = {
@@ -208,14 +236,21 @@ static esp_err_t connect_once(void)
         /* Steady DTR/RTS, never reset or bootloader pulses. */
         err = cdc_acm_host_set_control_line_state(s_device, true, true);
     }
-    if (err == ESP_OK && atomic_load(&s_fault)) err = ESP_FAIL;
+    if (err == ESP_OK) {
+        /* A disconnect during setup wins. A later disconnect clears ready
+         * through latch_fault(), even before the owner returns to Spinel. */
+        portENTER_CRITICAL(&s_link_lock);
+        if (s_fault || atomic_load(&s_host_failed)) err = ESP_FAIL;
+        else s_ready = true;
+        portEXIT_CRITICAL(&s_link_lock);
+    }
+    if (atomic_load(&s_host_failed)) usb_rcp_halt("USB host unavailable", atomic_load(&s_host_error));
     if (err != ESP_OK) {
         esp_err_t close_err = close_device();
         if (close_err != ESP_OK) usb_rcp_halt("CDC setup cleanup failed", close_err);
         record_event("CDC setup failed", err);
         return err;
     }
-    atomic_store(&s_ready, true);
     record_event("USB connected", 0);
     ESP_LOGI(TAG, "USB connected at %d baud; byte transport ready", CONFIG_P4_ZBT2_BAUDRATE);
     return ESP_OK;
@@ -238,24 +273,22 @@ esp_err_t usb_rcp_start(void)
 esp_err_t usb_rcp_wait_ready(void)
 {
     if (atomic_load(&s_host_failed)) usb_rcp_halt("USB host unavailable", atomic_load(&s_host_error));
-    if (atomic_load(&s_fault)) return ESP_ERR_INVALID_STATE;
+    usb_rcp_link_state_t link = usb_rcp_get_link_state();
+    if (link.fault) return ESP_ERR_INVALID_STATE;
+    if (link.ready) return ESP_OK;
     unsigned delay_ms = 1000;
-    while (!atomic_load(&s_ready)) {
-        if (atomic_load(&s_host_failed)) usb_rcp_halt("USB host unavailable", atomic_load(&s_host_error));
+    for (;;) {
         esp_err_t err = connect_once();
-        if (err == ESP_OK) break;
+        if (err == ESP_OK) return ESP_OK;
         record_event("Waiting for ZBT-2", err);
         vTaskDelay(pdMS_TO_TICKS(delay_ms));
         if (delay_ms < 4000) delay_ms *= 2;
     }
-    return ESP_OK;
 }
 
 void usb_rcp_halt(const char *reason, esp_err_t code)
 {
-    atomic_store(&s_fault, true);
-    atomic_store(&s_ready, false);
-    atomic_store(&s_accept_rx, false);
+    latch_fault();
     remember_fault(reason, code, true);
     record_event(reason, code);
     ESP_LOGE(TAG, "Radio halted: %s code=%d; host supervision may restart the device", reason, code);
@@ -294,14 +327,14 @@ void usb_rcp_recover(void)
 esp_err_t usb_rcp_transport_rx(void *buffer, size_t length, size_t *received)
 {
     *received = 0;
-    if (atomic_load(&s_fault) || !atomic_load(&s_ready)) return ESP_FAIL;
+    if (!usb_rcp_get_link_state().ready) return ESP_FAIL;
     *received = xStreamBufferReceive(s_rx, buffer, length, 0);
     return *received ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 esp_err_t usb_rcp_transport_tx(const void *buffer, size_t length)
 {
-    if (atomic_load(&s_fault) || !atomic_load(&s_ready)) return ESP_FAIL;
+    if (!usb_rcp_get_link_state().ready) return ESP_FAIL;
     int64_t start = esp_timer_get_time();
     esp_err_t err = cdc_acm_host_data_tx_blocking(s_device, buffer, length, 1000);
     uint32_t elapsed = (uint32_t)(esp_timer_get_time() - start);
@@ -373,13 +406,13 @@ void usb_rcp_supervise(usb_rcp_health_t health)
     }
 }
 
-/* Lightweight sampler view: no event-ring stack copy or stats critical section.
- * These independent atomic loads are advisory, not an I/O ownership guarantee. */
+/* Lightweight coherent snapshot, independent of the event-ring lock. */
 usb_rcp_link_state_t usb_rcp_get_link_state(void)
 {
-    return (usb_rcp_link_state_t){
-        .ready = atomic_load(&s_ready), .fault = atomic_load(&s_fault),
-    };
+    portENTER_CRITICAL(&s_link_lock);
+    usb_rcp_link_state_t link = {.ready = s_ready, .fault = s_fault};
+    portEXIT_CRITICAL(&s_link_lock);
+    return link;
 }
 
 void usb_rcp_get_stats(usb_rcp_stats_t *out)
@@ -396,7 +429,8 @@ void usb_rcp_get_stats(usb_rcp_stats_t *out)
     out->rcp_window_restorations = prune_window(rcp_window, rcp_count, now);
     out->recovery_limit = USB_RCP_RECOVERY_LIMIT;
     out->recovery_window_seconds = USB_RCP_RECOVERY_WINDOW_SECONDS;
-    out->ready = atomic_load(&s_ready);
-    out->fault = atomic_load(&s_fault);
+    usb_rcp_link_state_t link = usb_rcp_get_link_state();
+    out->ready = link.ready;
+    out->fault = link.fault;
     out->observe_only = atomic_load(&s_observe_only);
 }
