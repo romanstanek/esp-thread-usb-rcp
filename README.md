@@ -76,3 +76,6 @@ Physical radio and network qualification belong to the consuming firmware.
 
 [MIT](LICENSE). ESP-IDF, OpenThread and USB driver dependencies retain
 their respective licenses.
+
+The [standalone P4 USB probe](examples/p4-usb/) checks USB discovery
+without starting Thread or Ethernet.
